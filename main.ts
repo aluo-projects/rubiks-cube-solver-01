@@ -84,6 +84,28 @@ for (let face = 0; face < 6; face++) {
   }
 }
 
+// Flat copies of the corner/edge permutation tables for allocation-free
+// replay of a phase-1 path (only permutations are needed at a leaf: phase 1
+// has already solved both orientations).
+const MCP = new Int8Array(18 * 8);
+const MEP = new Int8Array(18 * 12);
+for (let m = 0; m < 18; m++) {
+  for (let i = 0; i < 8; i++) MCP[m * 8 + i] = MOVE_CP[m][i];
+  for (let i = 0; i < 12; i++) MEP[m * 12 + i] = MOVE_EP[m][i];
+}
+
+// Factorial rank of a window of a typed array, values shifted by off.
+function permCoordT(a, start, len, off) {
+  let rank = 0;
+  for (let i = 0; i < len; i++) {
+    const v = a[start + i] - off;
+    let smaller = 0;
+    for (let j = i + 1; j < len; j++) if (a[start + j] - off < v) smaller++;
+    rank += smaller * FACT[len - 1 - i];
+  }
+  return rank;
+}
+
 function applyMoveToState(st, m) {
   const cp = MOVE_CP[m], co = MOVE_CO[m], ep = MOVE_EP[m], eo = MOVE_EO[m];
   const ncp = new Array(8), nco = new Array(8), nep = new Array(12), neo = new Array(12);
@@ -328,6 +350,28 @@ function buildPruning(sizeA, sizeB, moveA, moveB, moves, goalA, goalB) {
 const ALL_MOVES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 const AXIS = [0, 1, 2, 0, 1, 2]; // U/D = 0, R/L = 1, F/B = 2
 
+// Allowed next moves per previous face (-1..5, indexed by prevFace + 1),
+// precomputed with exactly the skip rules the searches used inline: never
+// repeat a face, and on one axis only turn the lower-indexed face first.
+// Iteration order is unchanged, so the search visits nodes in the same
+// order as before.
+const ALLOWED1 = [];
+const ALLOWED2 = [];
+for (let pf = -1; pf < 6; pf++) {
+  const l1 = [], l2 = [];
+  for (const m of ALL_MOVES) {
+    const face = (m / 3) | 0;
+    if (pf >= 0 && (face === pf || (AXIS[face] === AXIS[pf] && face < pf))) continue;
+    l1.push(m);
+  }
+  for (const m of PHASE2_MOVES) {
+    const face = (m / 3) | 0;
+    if (pf >= 0 && (face === pf || (AXIS[face] === AXIS[pf] && face < pf))) continue;
+    l2.push(m);
+  }
+  ALLOWED1.push(l1); ALLOWED2.push(l2);
+}
+
 let T = null; // tables, built lazily
 function tables() {
   if (T) return T;
@@ -351,14 +395,15 @@ function phase2Solve(cpC, epC, spC, maxLen, nodes, callLimit) {
   function dfs(cp, ep, sp, depth, prevFace) {
     if (nodes.n > nodes.limit || nodes.n > callLimit) return null;
     nodes.n++;
-    const h = Math.max(csPrun[cp * 24 + sp], esPrun[ep * 24 + sp]);
+    let h = csPrun[cp * 24 + sp];
+    if (h <= depth) { const h2 = esPrun[ep * 24 + sp]; if (h2 > h) h = h2; }
     if (h > depth) return null;
     if (depth === 0) return (cp === 0 && ep === 0 && sp === 0) ? [] : null;
     if (cp === 0 && ep === 0 && sp === 0) return [];
-    for (const m of PHASE2_MOVES) {
+    const list = ALLOWED2[prevFace + 1];
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
       const face = (m / 3) | 0;
-      if (face === prevFace) continue;
-      if (prevFace >= 0 && AXIS[face] === AXIS[prevFace] && face < prevFace) continue;
       const r = dfs(
         cornerMove[cp * 18 + m],
         edgeMove[ep * 18 + m],
@@ -410,40 +455,56 @@ function solveCube(state, nodeBudget) {
   // ones are found at their own d1), phase 2 gets the remaining allowance,
   // and the search stops at the first complete solution — the caller then
   // re-runs it with cap = best - 1 to force a shorter one.
+  // Scratch buffers for allocation-free replay of a phase-1 path at a leaf.
+  const cpA = new Int8Array(8), cpB = new Int8Array(8);
+  const epA = new Int8Array(12), epB = new Int8Array(12);
   function tryWithCap(cap) {
-    const path = [];
+    const path = new Int8Array(26);
     let found = null;
-    function dfs(t, f, s, depth, prevFace) {
+    function dfs(t, f, s, depth, prevFace, pos) {
       if (found !== null || nodes.n > nodes.limit) return;
       nodes.n++;
-      const h = Math.max(tsPrun[t * 495 + s], fsPrun[f * 495 + s], tfPrun[t * 2048 + f]);
+      // Same max as before, evaluated strongest-table-first so a prune is
+      // usually decided by the first lookup.
+      let h = tfPrun[t * 2048 + f];
+      if (h <= depth) { const h2 = tsPrun[t * 495 + s]; if (h2 > h) h = h2; }
+      if (h <= depth) { const h3 = fsPrun[f * 495 + s]; if (h3 > h) h = h3; }
       if (h > depth) return;
       if (depth === 0) {
         if (t === 0 && f === 0 && s === SLICE_GOAL) {
-          let st = state;
-          for (const m of path) st = applyMoveToState(st, m);
-          const cpC = permCoord(st.cp);
-          const epC = permCoord(st.ep.slice(0, 8));
-          const spC = permCoord(st.ep.slice(8).map((v) => v - 8));
+          let scp = cpA, scp2 = cpB, sep = epA, sep2 = epB;
+          scp.set(state.cp); sep.set(state.ep);
+          for (let i = 0; i < pos; i++) {
+            const m = path[i], bc = m * 8, be = m * 12;
+            for (let j = 0; j < 8; j++) scp2[j] = scp[MCP[bc + j]];
+            for (let j = 0; j < 12; j++) sep2[j] = sep[MEP[be + j]];
+            const tc = scp; scp = scp2; scp2 = tc;
+            const te = sep; sep = sep2; sep2 = te;
+          }
+          const cpC = permCoordT(scp, 0, 8, 0);
+          const epC = permCoordT(sep, 0, 8, 0);
+          const spC = permCoordT(sep, 8, 4, 8);
           const callLimit = Math.min(nodes.limit, nodes.n + 120000);
-          const p2 = phase2Solve(cpC, epC, spC, cap - path.length, nodes, callLimit);
-          if (p2 !== null) found = simplify([...path, ...p2]);
+          const p2 = phase2Solve(cpC, epC, spC, cap - pos, nodes, callLimit);
+          if (p2 !== null) {
+            const p1 = [];
+            for (let i = 0; i < pos; i++) p1.push(path[i]);
+            found = simplify([...p1, ...p2]);
+          }
         }
         return;
       }
-      for (let m = 0; m < 18; m++) {
-        const face = (m / 3) | 0;
-        if (face === prevFace) continue;
-        if (prevFace >= 0 && AXIS[face] === AXIS[prevFace] && face < prevFace) continue;
-        path.push(m);
-        dfs(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m], depth - 1, face);
-        path.pop();
+      const list = ALLOWED1[prevFace + 1];
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        path[pos] = m;
+        dfs(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m], depth - 1, (m / 3) | 0, pos + 1);
         if (found !== null || nodes.n > nodes.limit) return;
       }
     }
     const h0 = Math.max(tsPrun[t0 * 495 + s0], fsPrun[f0 * 495 + s0], tfPrun[t0 * 2048 + f0]);
     for (let d1 = h0; d1 <= cap && found === null && nodes.n <= nodes.limit; d1++) {
-      dfs(t0, f0, s0, d1, -1);
+      dfs(t0, f0, s0, d1, -1, 0);
     }
     return found;
   }
@@ -471,7 +532,7 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Node budget per cube for the optimisation search (deterministic; the first
 // solution is found long before this matters).
-const NODE_BUDGET = 25000000;
+const NODE_BUDGET = 40000000;
 
 const ids = readdirSync(INPUT_DIR).sort();
 for (const id of ids) {
