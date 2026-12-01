@@ -460,13 +460,22 @@ function solveCube(state, nodeBudget) {
   const epA = new Int8Array(12), epB = new Int8Array(12);
   function tryWithCap(cap) {
     const path = new Int8Array(26);
+    // Per-depth scratch for dynamic move ordering (indexed by pos * 18):
+    // child twist/flip/slice coords, child tf-pruning value, and move.
+    const oT = new Int16Array(26 * 18);
+    const oF = new Int16Array(26 * 18);
+    const oS = new Int16Array(26 * 18);
+    const oH = new Uint8Array(26 * 18);
+    const oM = new Int8Array(26 * 18);
+    const oI = new Int8Array(26 * 18);
     let found = null;
-    function dfs(t, f, s, depth, prevFace, pos) {
+    function dfs(t, f, s, depth, prevFace, pos, hTf) {
       if (found !== null || nodes.n > nodes.limit) return;
       nodes.n++;
       // Same max as before, evaluated strongest-table-first so a prune is
-      // usually decided by the first lookup.
-      let h = tfPrun[t * 2048 + f];
+      // usually decided by the first lookup. hTf (the tf-table value) is
+      // passed down by the caller, which computed it while ordering moves.
+      let h = (hTf === undefined) ? tfPrun[t * 2048 + f] : hTf;
       if (h <= depth) { const h2 = tsPrun[t * 495 + s]; if (h2 > h) h = h2; }
       if (h <= depth) { const h3 = fsPrun[f * 495 + s]; if (h3 > h) h = h3; }
       if (h > depth) return;
@@ -495,16 +504,49 @@ function solveCube(state, nodeBudget) {
         return;
       }
       const list = ALLOWED1[prevFace + 1];
-      for (let i = 0; i < list.length; i++) {
+      // Variant W2: V6 best-child-first ordering ONLY at the top K levels
+      // of each d1 pass (pos < ORDER_DEPTH); deeper nodes use plain
+      // ALLOWED1 order. Shallow nodes are few, so the ordering cost is
+      // negligible, while the dive is still steered into the best subtree.
+      const ORDER_DEPTH = 3;
+      if (pos < ORDER_DEPTH) {
+      const base = pos * 18;
+      const tb = t * 18, fb = f * 18, sb = s * 18;
+      const n = list.length;
+      for (let i = 0; i < n; i++) {
         const m = list[i];
+        const ct = twistMove[tb + m], cf = flipMove[fb + m], cs = sliceMove[sb + m];
+        oT[base + i] = ct; oF[base + i] = cf; oS[base + i] = cs;
+        oH[base + i] = tfPrun[ct * 2048 + cf];
+        oM[base + i] = m;
+      }
+      // Best-child-first only: move the single lowest-tf child to the
+      // front, the rest keep ALLOWED1 order. The descent follows the best
+      // child at every level (where the steering gain comes from) without
+      // paying for a full sort.
+      for (let i = 0; i < n; i++) oI[base + i] = i;
+      let bi = 0;
+      for (let i = 1; i < n; i++) if (oH[base + i] < oH[base + bi]) bi = i;
+      if (bi !== 0) { const tmp = oI[base]; oI[base] = oI[base + bi]; oI[base + bi] = tmp; }
+      for (let k = 0; k < n; k++) {
+        const i = oI[base + k];
+        const m = oM[base + i];
         path[pos] = m;
-        dfs(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m], depth - 1, (m / 3) | 0, pos + 1);
+        dfs(oT[base + i], oF[base + i], oS[base + i], depth - 1, (m / 3) | 0, pos + 1, oH[base + i]);
         if (found !== null || nodes.n > nodes.limit) return;
+      }
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i];
+          path[pos] = m;
+          dfs(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m], depth - 1, (m / 3) | 0, pos + 1);
+          if (found !== null || nodes.n > nodes.limit) return;
+        }
       }
     }
     const h0 = Math.max(tsPrun[t0 * 495 + s0], fsPrun[f0 * 495 + s0], tfPrun[t0 * 2048 + f0]);
     for (let d1 = h0; d1 <= cap && found === null && nodes.n <= nodes.limit; d1++) {
-      dfs(t0, f0, s0, d1, -1, 0);
+      dfs(t0, f0, s0, d1, -1, 0, tfPrun[t0 * 2048 + f0]);
     }
     return found;
   }

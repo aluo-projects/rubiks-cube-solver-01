@@ -23,9 +23,9 @@ Kociemba's two-phase algorithm, implemented from first principles:
 
 ## Verified on the kit's practice set
 
-- This solver: **675,609** / 1,000,000 (all 10 cubes answered)
+- This solver: **679,844** / 1,000,000 (all 10 cubes answered)
 - House baseline (two-phase 1.0.0, first solution ≤ 22 moves): 564,967
-- Run time: ~16 s for the whole set locally (limit is 60 s)
+- Run time: ~18 s for the whole set locally (limit is 60 s)
 
 ## Run
 
